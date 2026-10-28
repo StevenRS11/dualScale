@@ -1,34 +1,34 @@
 /*
-  ESP32 Dual Scale – Load Cell Display Test (Auto NFC Write)
-  Reads two HX711 load cells and displays both values every 2 seconds.
-  NFC tags are checked automatically every 2 seconds; if a tag is PRESENT,
-  the device writes once (on presence edge) and does not read from NFC at all.
+  ESP32-S3 Dual Scale – NAU7802 dual-channel load cell amp + Auto NFC Write
+  Reads a single NAU7802 dual-channel ADC (head = CH2 / load cell B,
+  handle = CH1) and displays Balance Point / Equivalent Swing Weight.
+
+  I2C topology (ESP32-S3 has two hardware I2C controllers):
+    Wire  (I2C0): OLED display + NFC reader    -> SDA=8, SCL=7
+    Wire1 (I2C1): NAU7802 load cell amp only   -> SDA=3, SCL=4  (DRDY=6)
 */
 
 #define DISPLAY_TYPE_TFT   0
 #define DISPLAY_TYPE_OLED  1
 
-// I2C pins (from schematic)
-#define SCREEN_SDA    8   // GP6
+// OLED + NFC I2C pins (Wire, shared bus)
+#define SCREEN_SDA    8   // GP8
 #define SCREEN_SCL    7   // GP7
 
-// RFID I2C pins (separate bus)
-#define RFID_SDA      10  // GP10
-#define RFID_SCL      11  // GP11
-
+// NAU7802 I2C pins (Wire1, dedicated)
+#define NAU_SDA       3   // GP3 (SDIO)
+#define NAU_SCL       4   // GP4 (SCLK)
+#define NAU_DRDY      6   // GP6 (data-ready; optional, we poll available())
 
 #define OLED_ADDR 0x3C
-
-#define LOADCELL_DOUT2 6   // Adjust pins for your wiring
-#define LOADCELL_SCK2  5
-#define LOADCELL_DOUT1 3
-#define LOADCELL_SCK1  4
+#define NFC_ADDR  0x28   // MFRC522 on Wire
+#define NAU_ADDR  0x2A   // NAU7802 on Wire1
 
 #define BUTTON  9
 
 
 #include <Arduino.h>
-#include <HX711.h>
+#include <SparkFun_Qwiic_Scale_NAU7802_Arduino_Library.h>
 #include <Preferences.h>
 #include <PaddleDNA.h>
 
@@ -46,13 +46,24 @@ using namespace PaddleDNA;
   #include <Adafruit_SSD1306.h>
   #define SCREEN_WIDTH 128
   #define SCREEN_HEIGHT 64
-  // Wire is used for the screen, Wire1 for RFID (both pre-defined by ESP32)
+  // Wire drives the OLED and NFC reader; Wire1 is the NAU7802's alone
   Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 #endif
 
-HX711 scale1;
-HX711 scale2;
+NAU7802 nau;
 Preferences prefs;
+
+// NAU7802 channel assignment (CH2 = head / load cell B, CH1 = handle)
+#define CH_HEAD    NAU7802_CHANNEL_2
+#define CH_HANDLE  NAU7802_CHANNEL_1
+#define NAU_I2C_HZ 400000
+
+// Sampling depth (trimmed average; first NAU_SETTLE_SAMPLES are discarded
+// after each channel switch + AFE calibration)
+const int NAU_SETTLE_SAMPLES = 2;
+const int LIVE_SAMPLES       = 5;   // per channel, live display
+const int MEAS_SAMPLES       = 12;  // per channel, final measurement
+const int TARE_SAMPLES       = 12;  // per channel, tare
 
 // PaddleDNA Payload library
 NFC nfc;
@@ -72,10 +83,20 @@ const uint8_t PRIVATE_KEY[32] = {
   0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB
 };
 
-float calFactor1 = 1.0f;
-float calFactor2 = 1.0f;
+// Calibration factors (counts per gram) and zero-load offsets (raw counts).
+// The NAU7802 has no persistent hardware offset register we rely on, so the
+// tare is tracked in software and subtracted at read time.
+float calFactorHead   = 1.0f;   // CH2 (load cell B)
+float calFactorHandle = 1.0f;   // CH1
+long  tareHead   = 0;           // CH2 zero-load raw
+long  tareHandle = 0;           // CH1 zero-load raw
 
-// Calibration data structure for redundant NVS storage
+// True only while calibrate() is running. When set, nauReadChannel() echoes
+// every trimmed-average raw reading over serial for cal debugging.
+bool  calActive = false;
+
+// Calibration data structure for redundant NVS storage.
+// Field "1" = handle (CH1), field "2" = head (CH2).
 struct CalData {
   float cal1;
   float cal2;
@@ -130,9 +151,10 @@ static bool calDataValid(const CalData& d) {
   // Check CRC over everything except the crc field itself
   uint32_t expected = calCrc32(&d, offsetof(CalData, crc));
   if (d.crc != expected) return false;
-  // Range/NaN checks
-  if (isnan(d.cal1) || isinf(d.cal1) || d.cal1 < 0.1f || d.cal1 > 1000000.0f) return false;
-  if (isnan(d.cal2) || isinf(d.cal2) || d.cal2 < 0.1f || d.cal2 > 1000000.0f) return false;
+  // Range/NaN checks. A load cell wired so that load DECREASES counts yields a
+  // negative counts/gram slope, which is perfectly valid — gate on magnitude.
+  if (isnan(d.cal1) || isinf(d.cal1) || fabsf(d.cal1) < 0.1f || fabsf(d.cal1) > 1000000.0f) return false;
+  if (isnan(d.cal2) || isinf(d.cal2) || fabsf(d.cal2) < 0.1f || fabsf(d.cal2) > 1000000.0f) return false;
   if (d.tare1 == LONG_MIN || d.tare2 == LONG_MIN) return false;
   return true;
 }
@@ -140,49 +162,10 @@ static bool calDataValid(const CalData& d) {
 // Display update timing
 const unsigned long updateInterval = 500;    // display refresh cadence
 
-// Rolling accumulator for continuous sampling
-const int RING_SIZE = 100;                   // enough for ~2s at HX711 rate
-const unsigned long RING_WINDOW_MS = 2000;   // average over last 2 seconds
-struct ScaleRing {
-  long    vals[RING_SIZE];
-  unsigned long ts[RING_SIZE];
-  int     head = 0;
-  int     count = 0;
-
-  void push(long v, unsigned long t) {
-    vals[head] = v;
-    ts[head] = t;
-    head = (head + 1) % RING_SIZE;
-    if (count < RING_SIZE) count++;
-  }
-
-  // Average all samples within the last windowMs, trimming min/max
-  bool average(unsigned long now, unsigned long windowMs, long &out) {
-    long minVal = LONG_MAX, maxVal = LONG_MIN;
-    long sum = 0;
-    int  n = 0;
-    for (int i = 0; i < count; i++) {
-      int idx = (head - 1 - i + RING_SIZE) % RING_SIZE;
-      if (now - ts[idx] > windowMs) break;  // older than window
-      long v = vals[idx];
-      if (v < minVal) minVal = v;
-      if (v > maxVal) maxVal = v;
-      sum += v;
-      n++;
-    }
-    if (n < 3) { out = 0; return false; }   // not enough samples yet
-    // Trim min and max for outlier rejection
-    sum -= minVal + maxVal;
-    out = sum / (n - 2);
-    return true;
-  }
-};
-
-ScaleRing ring1, ring2;
 unsigned long lastUpdate = 0;
 
-float lastVal1 = 0.0f;
-float lastVal2 = 0.0f;
+float lastVal1 = 0.0f;   // head (grams)
+float lastVal2 = 0.0f;   // handle (grams)
 
 // Measurement workflow state machine
 enum MachineState {
@@ -230,7 +213,7 @@ ButtonState buttonState = BTN_IDLE;
 unsigned long buttonPressStart = 0;
 const unsigned long BUTTON_HOLD_TIME = 3000;
  
-long readStable(HX711 &scale);
+bool nauReadChannel(uint8_t channel, int nSamples, long &out);
 void updateReadings();
 void saveCalibration();
 void loadCalibration();
@@ -258,12 +241,12 @@ namespace Display {
     tft.setTextDatum(TL_DATUM);
   #elif DISPLAY_TYPE_OLED
     Wire.begin(SCREEN_SDA, SCREEN_SCL);
-    Wire.setClock(400000);
     if (!display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
       Serial.println(F("SSD1306 allocation failed"));
       for (;;)
         delay(100);
     }
+    Wire.setClock(400000);   // must come AFTER display.begin(), which resets it
     display.clearDisplay();
     display.setTextSize(1);
     display.setTextColor(SSD1306_WHITE);
@@ -306,9 +289,61 @@ void showStatus(const String &line1, const String &line2 = String()) {
   statusShown = true;
 }
 
+// ---- I2C module connectivity reporting ----
+
+// Returns true if a device ACKs at the given address on the given bus.
+static bool i2cProbe(TwoWire &bus, uint8_t addr) {
+  bus.beginTransmission(addr);
+  return bus.endTransmission() == 0;
+}
+
+// Print one fixed-width row of the I2C module report.
+static void reportI2CModule(const char *name, const char *busName,
+                            const char *pins, uint8_t addr, bool present) {
+  Serial.printf("  %-13s %-5s %-7s 0x%02X  %s\n",
+                name, busName, pins, addr,
+                present ? "CONNECTED" : "-- MISSING --");
+}
+
+// Probe every known module and print a structured connectivity report.
+// Leaves Wire (OLED + NFC) and Wire1 (NAU7802) initialized.
+static bool g_oledPresent = false;
+static bool g_nfcPresent  = false;
+static bool g_nauPresent  = false;
+
+static void scanI2CModules() {
+  // OLED and NFC share Wire; the NAU7802 has Wire1 to itself
+  Wire.begin(SCREEN_SDA, SCREEN_SCL);
+  Wire.setClock(400000);
+  Wire1.begin(NAU_SDA, NAU_SCL);
+  Wire1.setClock(NAU_I2C_HZ);
+  delay(100);  // ESP32-S3: let the buses settle before the first transaction
+  g_oledPresent = i2cProbe(Wire, OLED_ADDR);
+  g_nfcPresent  = i2cProbe(Wire, NFC_ADDR);
+  g_nauPresent  = i2cProbe(Wire1, NAU_ADDR);
+
+  Serial.println();
+  Serial.println("================ I2C Module Report ================");
+  Serial.println("  Module        Bus   Pins     Addr  Status");
+  Serial.println("  ------------------------------------------------");
+  reportI2CModule("OLED Display", "Wire",  "SDA8/7", OLED_ADDR, g_oledPresent);
+  reportI2CModule("NFC MFRC522",  "Wire",  "SDA8/7", NFC_ADDR,  g_nfcPresent);
+  reportI2CModule("NAU7802 amp",  "Wire1", "SDA3/4", NAU_ADDR,  g_nauPresent);
+  Serial.println("===================================================");
+  Serial.println();
+  Serial.flush();  // push the report out before the heavier init work
+}
+
 void setup() {
   Serial.begin(115200);
-  delay(100); // Let serial stabilize
+  // ESP32-S3 uses native USB CDC: anything printed before the host enumerates
+  // the port is silently dropped. Wait (briefly) for the connection so the
+  // boot-time I2C report and module init logs aren't lost.
+  unsigned long serialWaitStart = millis();
+  while (!Serial && (millis() - serialWaitStart) < 2000) {
+    delay(10);
+  }
+  delay(300);  // extra margin for the CDC host to attach
   Serial.println("Init start");
 
   // Configure button pin with internal pull-up
@@ -340,18 +375,30 @@ void setup() {
     prefs.end();
   }
 
+  // Probe all I2C modules and print a report. Initializes Wire and Wire1.
+  scanI2CModules();
+
   Serial.println("Display Init start");
   Display::begin();
   Serial.println("Display Init finish");
 
-  // Initialize Payload library
-  Serial.println("Payload Init Start");
-  Wire1.begin(RFID_SDA, RFID_SCL);
-  Wire1.setClock(400000);
-  delay(100);  // Critical: stabilize I2C before NFC init
+  // NAU7802 load cell amp (Wire1, initialized by scanI2CModules)
+  Serial.println("NAU7802 Init Start");
+  if (!nau.begin(Wire1)) {
+    Serial.println("NAU7802 init failed - load cell amp not detected");
+    showStatus("Load cell err", "NAU7802 missing");
+  } else {
+    nau.setLDO(NAU7802_LDO_3V3);
+    nau.setGain(NAU7802_GAIN_128);
+    nau.setSampleRate(NAU7802_SPS_40);   // medium rate, good noise rejection
+    nau.calibrateAFE();                  // internal offset cal
+    Serial.println("NAU7802 initialized successfully");
+  }
 
-  nfc.setDebug(true);  // Enable NFC debug output
-  if (!nfc.begin(Wire1)) {
+  // Initialize Payload library (NFC reader shares Wire with the OLED)
+  Serial.println("Payload Init Start");
+  nfc.setDebug(true);
+  if (!nfc.begin(Wire)) {
     Serial.println("NFC init failed");
     showStatus("NFC Error", "Init failed");
   } else {
@@ -367,11 +414,6 @@ void setup() {
 
   accumulator = new MeasurementAccumulator(nfc, crypto, 9);
   Serial.println("Payload Init Finish");
-
-  // Load cells
-  Serial.println("Load cells init");
-  scale1.begin(LOADCELL_DOUT1, LOADCELL_SCK1);
-  scale2.begin(LOADCELL_DOUT2, LOADCELL_SCK2);
 
   if (skipCalibration) {
     Serial.println("[NVS] Skipping calibration load due to boot loop detection");
@@ -399,7 +441,74 @@ void setup() {
   }
 }
 
+// ---- Temporary NAU7802 debug console (serial, newline-terminated) ----
+// hold on|off        suspend/resume live IDLE reads
+// regs               dump NAU registers 0x00-0x1F
+// raw <ch> <n> [nc]  read n raw samples on ch (1/2); "nc" skips calibrateAFE
+// gain <0-7> | sps <0-7> | ldo <0-7> | cap <0|1> | wreg <reg> <val> (decimal) | init | afe
+bool dbgHold = false;
+
+static void dbgRaw(uint8_t ch, int n, bool doCal) {
+  bool okCh = nau.setChannel(ch == 2 ? NAU7802_CHANNEL_2 : NAU7802_CHANNEL_1);
+  nau.clearBit(NAU7802_PGA_PWR_PGA_CAP_EN, NAU7802_PGA_PWR);
+  bool okCal = doCal ? nau.calibrateAFE() : true;
+  Serial.printf("[DBG] ch=%u setChannel=%d afe=%s ctrl2=0x%02X ofs=%ld gain=0x%08lX\n",
+                ch, okCh, doCal ? (okCal ? "ok" : "ERR") : "skip",
+                nau.getRegister(NAU7802_CTRL2),
+                (long)nau.get24BitRegister(NAU7802_OCAL1_B2),
+                (unsigned long)nau.get32BitRegister(NAU7802_GCAL1_B3));
+  for (int i = 0; i < n; ++i) {
+    long v;
+    if (!nauNextSample(v, 500)) { Serial.println("[DBG] timeout"); return; }
+    Serial.printf("[DBG] %d: %ld (0x%06lX)\n", i, v, (unsigned long)(v & 0xFFFFFF));
+  }
+}
+
+static void debugConsole() {
+  static String line;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c != '\n' && c != '\r') { line += c; continue; }
+    line.trim();
+    if (line.length() == 0) continue;
+    String cmd = line; line = "";
+    int a = 0, b = 0;
+    char w[8] = {0};
+    int nArgs = sscanf(cmd.c_str(), "%*s %d %d %7s", &a, &b, w);
+    if (cmd.startsWith("hold")) {
+      dbgHold = cmd.endsWith("on");
+      Serial.printf("[DBG] hold=%d\n", dbgHold);
+    } else if (cmd == "regs") {
+      for (uint8_t r = 0; r <= 0x1F; ++r)
+        Serial.printf("[DBG] reg 0x%02X = 0x%02X\n", r, nau.getRegister(r));
+    } else if (cmd.startsWith("raw")) {
+      dbgRaw(a, nArgs >= 2 ? b : 5, !(nArgs >= 3 && strcmp(w, "nc") == 0));
+    } else if (cmd.startsWith("gain")) {
+      Serial.printf("[DBG] setGain(%d)=%d\n", a, nau.setGain(a));
+    } else if (cmd.startsWith("sps")) {
+      Serial.printf("[DBG] setSampleRate(%d)=%d\n", a, nau.setSampleRate(a));
+    } else if (cmd.startsWith("ldo")) {
+      Serial.printf("[DBG] setLDO(%d)=%d\n", a, nau.setLDO(a));
+    } else if (cmd.startsWith("cap")) {
+      bool ok = a ? nau.setBit(NAU7802_PGA_PWR_PGA_CAP_EN, NAU7802_PGA_PWR)
+                  : nau.clearBit(NAU7802_PGA_PWR_PGA_CAP_EN, NAU7802_PGA_PWR);
+      Serial.printf("[DBG] cap=%d ok=%d\n", a, ok);
+    } else if (cmd.startsWith("wreg")) {
+      Serial.printf("[DBG] reg 0x%02X <= 0x%02X ok=%d readback=0x%02X\n", a, b,
+                    nau.setRegister(a, b), nau.getRegister(a));
+    } else if (cmd == "init") {
+      Serial.printf("[DBG] begin=%d\n", nau.begin(Wire1));
+    } else if (cmd == "afe") {
+      Serial.printf("[DBG] calibrateAFE=%d\n", nau.calibrateAFE());
+    } else {
+      Serial.printf("[DBG] unknown: %s\n", cmd.c_str());
+    }
+  }
+}
+
 void loop() {
+  debugConsole();
+
   // Button monitoring with short/long press detection
   bool buttonPressed = (digitalRead(BUTTON) == LOW);
 
@@ -431,7 +540,7 @@ void loop() {
         } else {
           // In any other state (NFC workflow): ABORT
           Serial.println("Long press - aborting operation");
-          nfc.halt();  // Release tag if one is selected
+          nfc.halt();          // Release tag if one is selected
           showStatus("Cancelled");
           delay(1000);
           currentState = IDLE;
@@ -446,17 +555,6 @@ void loop() {
         buttonState = BTN_IDLE;
       }
       break;
-  }
-
-  // Continuous sampling — grab one reading per scale each loop iteration
-  if (currentState == IDLE) {
-    unsigned long now = millis();
-    if (scale1.is_ready()) {
-      ring1.push(scale1.read(), now);
-    }
-    if (scale2.is_ready()) {
-      ring2.push(scale2.read(), now);
-    }
   }
 
   // State machine handler
@@ -489,7 +587,7 @@ void loop() {
 }
 
 void handleIdleState() {
-  if (millis() - lastUpdate >= updateInterval) {
+  if (!dbgHold && millis() - lastUpdate >= updateInterval) {
     lastUpdate = millis();
     updateReadings();
   }
@@ -516,10 +614,11 @@ void handleMeasuringState() {
 
   // After 4 seconds, take final measurement
   if (elapsed >= STABILIZATION_TIME) {
-    long raw1 = readStable(scale1);
-    long raw2 = readStable(scale2);
+    long rawHead = 0, rawHandle = 0;
+    bool okHead   = nauReadChannel(CH_HEAD,   MEAS_SAMPLES, rawHead);
+    bool okHandle = nauReadChannel(CH_HANDLE, MEAS_SAMPLES, rawHandle);
 
-    if (raw1 == 0 || raw2 == 0) {
+    if (!okHead || !okHandle) {
       showStatus("Measurement", "failed");
       delay(2000);
       currentState = IDLE;
@@ -527,9 +626,9 @@ void handleMeasuringState() {
       return;
     }
 
-    // Capture measurements
-    measuredHeadWeight = (raw1 - scale1.get_offset()) / calFactor1;
-    measuredHandleWeight = (raw2 - scale2.get_offset()) / calFactor2;
+    // Capture measurements (subtract software tare, divide by counts/gram)
+    measuredHeadWeight   = (rawHead   - tareHead)   / calFactorHead;
+    measuredHandleWeight = (rawHandle - tareHandle) / calFactorHandle;
 
     // Calculate display values
     lastVal1 = measuredHeadWeight;
@@ -740,72 +839,113 @@ void handleWriteFailedState() {
   }
 }
 
-long readStable(HX711 &scale) {
-  // Wait for the HX711 to become ready; bail out if it never does
-  if (!scale.wait_ready_timeout(1000)) {
-    Serial.println("HX711 not ready");
-    return 0;
-  }
-
-  long samples[10];
-  for (int i = 0; i < 10; ++i) {
-    samples[i] = scale.read();
+// Wait (with timeout) for the next NAU7802 conversion and return it.
+// Returns false if no sample arrives within timeoutMs.
+static bool nauNextSample(long &out, unsigned long timeoutMs) {
+  unsigned long t0 = millis();
+  while (!nau.available()) {
+    if (millis() - t0 > timeoutMs) return false;
     delay(1);  // yield to avoid watchdog reset
   }
-  long minVal = samples[0];
-  long maxVal = samples[0];
-  long sum = 0;
-  for (int i = 0; i < 10; ++i) {
-    if (samples[i] < minVal) minVal = samples[i];
-    if (samples[i] > maxVal) maxVal = samples[i];
-    sum += samples[i];
+  out = nau.getReading();
+  return true;
+}
+
+// Read one NAU7802 channel: switch to it, recalibrate the AFE (internal
+// offset cal — does not disturb the external load), discard settling
+// conversions, then return a min/max-trimmed average of nSamples.
+// Returns false on I2C/timeout failure.
+bool nauReadChannel(uint8_t channel, int nSamples, long &out) {
+  out = 0;
+  if (!nau.setChannel(channel)) {
+    Serial.println("NAU7802 setChannel failed");
+    return false;
   }
-  sum -= minVal + maxVal;
-  return sum / 8;
+  // The NAU7802's CH2 input pin is shared with the PGA bypass-cap ("CAP") pin.
+  // With PGA_CAP_EN set (the default), that cap loads/attenuates CH2, so CH2
+  // reads less per unit load than CH1. Clear it on every channel switch (not
+  // done by setChannel) so both channels have matched sensitivity. Must precede
+  // calibrateAFE so the AFE offset cal reflects the cap-disabled config.
+  nau.clearBit(NAU7802_PGA_PWR_PGA_CAP_EN, NAU7802_PGA_PWR);
+  nau.calibrateAFE();                 // required after each channel switch
+
+  // Discard the first few conversions after the switch (settling)
+  long discard;
+  for (int i = 0; i < NAU_SETTLE_SAMPLES; ++i) {
+    if (!nauNextSample(discard, 500)) {
+      Serial.println("NAU7802 not ready (settle)");
+      return false;
+    }
+  }
+
+  long minVal = LONG_MAX, maxVal = LONG_MIN, sum = 0;
+  int got = 0;
+  for (int i = 0; i < nSamples; ++i) {
+    long v;
+    if (!nauNextSample(v, 500)) break;
+    if (v < minVal) minVal = v;
+    if (v > maxVal) maxVal = v;
+    sum += v;
+    got++;
+  }
+  if (got < 3) {
+    Serial.println("NAU7802 insufficient samples");
+    return false;
+  }
+  sum -= minVal + maxVal;             // trim outliers
+  out = sum / (got - 2);
+  if (calActive) {
+    Serial.printf("[CAL] %s raw=%ld (n=%d min=%ld max=%ld)\n",
+                  (channel == CH_HEAD) ? "HEAD" : "HANDLE",
+                  out, got, minVal, maxVal);
+  }
+  return true;
 }
 
 void updateReadings() {
-  unsigned long now = millis();
-  long raw1 = 0, raw2 = 0;
-  bool ok1 = ring1.average(now, RING_WINDOW_MS, raw1);
-  bool ok2 = ring2.average(now, RING_WINDOW_MS, raw2);
+  // The NAU7802 multiplexes a single ADC, so we can't sample both channels at
+  // once. Read ONE channel per call, alternating, to keep the loop responsive.
+  // lastVal1 = head (CH2), lastVal2 = handle (CH1); both persist between calls.
+  static uint8_t liveToggle = 0;
+  static bool headReady = false, handleReady = false;
+
+  long raw;
+  if (liveToggle == 0) {
+    headReady = nauReadChannel(CH_HEAD, LIVE_SAMPLES, raw);
+    if (headReady) lastVal1 = (raw - tareHead) / calFactorHead;
+  } else {
+    handleReady = nauReadChannel(CH_HANDLE, LIVE_SAMPLES, raw);
+    if (handleReady) lastVal2 = (raw - tareHandle) / calFactorHandle;
+  }
+  liveToggle ^= 1;
 
   #if DISPLAY_TYPE_OLED
-  if (!ok1 && !ok2) {
-    showStatus("Load cells", "not ready");
-    return;
-  } else if (!ok1) {
-    showStatus("Scale 1 (head)", "not ready");
-    return;
-  } else if (!ok2) {
-    showStatus("Scale 2 (handle)", "not ready");
+  if (!headReady && !handleReady) {
+    showStatus("Load cell", "not ready");
     return;
   }
   #endif
-  // Validate calibration factors to prevent NaN
-  if (calFactor1 < 0.1f || calFactor1 > 1000000.0f || isnan(calFactor1) || isinf(calFactor1)) {
-    showStatus("Invalid cal", "Scale 1 - recal");
-    Serial.printf("Invalid calFactor1: %.2f\n", calFactor1);
+
+  // Validate calibration factors to prevent NaN. Gate on magnitude so a valid
+  // negative (decreasing) slope isn't rejected.
+  if (fabsf(calFactorHead) < 0.1f || fabsf(calFactorHead) > 1000000.0f || isnan(calFactorHead) || isinf(calFactorHead)) {
+    showStatus("Invalid cal", "Head - recal");
+    Serial.printf("Invalid calFactorHead: %.2f\n", calFactorHead);
     return;
   }
-  if (calFactor2 < 0.1f || calFactor2 > 1000000.0f || isnan(calFactor2) || isinf(calFactor2)) {
-    showStatus("Invalid cal", "Scale 2 - recal");
-    Serial.printf("Invalid calFactor2: %.2f\n", calFactor2);
+  if (fabsf(calFactorHandle) < 0.1f || fabsf(calFactorHandle) > 1000000.0f || isnan(calFactorHandle) || isinf(calFactorHandle)) {
+    showStatus("Invalid cal", "Handle - recal");
+    Serial.printf("Invalid calFactorHandle: %.2f\n", calFactorHandle);
     return;
   }
 
-  float val1 = (raw1 - scale1.get_offset()) / calFactor1;
-  float val2 = (raw2 - scale2.get_offset()) / calFactor2;
+  float val1 = lastVal1;  // head (grams)
+  float val2 = lastVal2;  // handle (grams)
 
   // Check for invalid results
-  if (isnan(val1) || isinf(val1)) {
-    showStatus("Scale 1 error", "NaN/Inf result");
-    Serial.printf("Scale 1 invalid result: %.2f\n", val1);
-    return;
-  }
-  if (isnan(val2) || isinf(val2)) {
-    showStatus("Scale 2 error", "NaN/Inf result");
-    Serial.printf("Scale 2 invalid result: %.2f\n", val2);
+  if (isnan(val1) || isinf(val1) || isnan(val2) || isinf(val2)) {
+    showStatus("Scale error", "NaN/Inf result");
+    Serial.printf("Invalid result: head=%.2f handle=%.2f\n", val1, val2);
     return;
   }
 
@@ -871,16 +1011,18 @@ void updateReadings() {
 
 void tare() {
   showStatus("Taring...");
-  if (scale1.wait_ready_timeout(1000)) {
-    scale1.tare();
+  long rawHead, rawHandle;
+  if (nauReadChannel(CH_HEAD, TARE_SAMPLES, rawHead)) {
+    tareHead = rawHead;
   } else {
-    Serial.println("scale1 tare timeout");
+    Serial.println("head (CH2) tare failed");
   }
-  if (scale2.wait_ready_timeout(1000)) {
-    scale2.tare();
+  if (nauReadChannel(CH_HANDLE, TARE_SAMPLES, rawHandle)) {
+    tareHandle = rawHandle;
   } else {
-    Serial.println("scale2 tare timeout");
+    Serial.println("handle (CH1) tare failed");
   }
+  Serial.printf("Tare: head=%ld handle=%ld\n", tareHead, tareHandle);
   showStatus("Tare done");
 }
 
@@ -890,21 +1032,47 @@ void perform_test() {
 
 // Returns true for short press, false if long-hold abort detected
 bool waitForButtonPress() {
-  // Wait for button to be pressed, showing live scale readings
+  // Make sure any prior press has fully released before we start watching, so
+  // a held-over press from the previous prompt isn't read as a fresh one.
+  while (digitalRead(BUTTON) == LOW) delay(10);
+  delay(50);  // debounce
+
+  // Wait for button to be pressed, showing live scale readings. Each NAU read
+  // blocks ~250ms (AFE cal + settle + samples); reading BOTH channels per cycle
+  // made the button unresponsive for ~0.5s at a time. Read one channel per
+  // cycle (alternating) and re-check the button right after, so a press that
+  // arrives during a read is caught promptly.
   unsigned long lastReadingUpdate = 0;
+  uint8_t liveToggle = 0;
+  long lastHead = 0, lastHandle = 0;
   while (digitalRead(BUTTON) == HIGH) {
-    // Update live scale readings every 500ms
-    if (millis() - lastReadingUpdate >= 500) {
+    if (millis() - lastReadingUpdate >= 250) {
       lastReadingUpdate = millis();
-      long raw1 = 0, raw2 = 0;
-      if (scale1.wait_ready_timeout(200)) raw1 = scale1.read();
-      if (scale2.wait_ready_timeout(200)) raw2 = scale2.read();
+      long raw = 0;
+      if (liveToggle == 0) {
+        if (nauReadChannel(CH_HEAD, LIVE_SAMPLES, raw)) lastHead = raw;
+      } else {
+        if (nauReadChannel(CH_HANDLE, LIVE_SAMPLES, raw)) lastHandle = raw;
+      }
+      liveToggle ^= 1;
+
+      // Erase the reading rows before redraw so stale digits from a longer
+      // previous value don't linger (printLine() does not clear its background).
+      #if DISPLAY_TYPE_OLED
+        display.fillRect(0, 36, SCREEN_WIDTH, SCREEN_HEIGHT - 36, BLACK);
+      #else
+        tft.fillRect(0, 36, 240, 44, TFT_BLACK);
+      #endif
       // Display on lower lines (prompt text is on lines 0 and 16)
-      Display::printLine(36, String("S1: ") + String(raw1));
-      Display::printLine(48, String("S2: ") + String(raw2));
+      Display::printLine(36, String("Head: ") + String(lastHead));
+      Display::printLine(48, String("Hand: ") + String(lastHandle));
       #if DISPLAY_TYPE_OLED
         display.display();
       #endif
+
+      // A press may have landed during the blocking read above — catch it now
+      // instead of waiting for the next 250ms tick.
+      if (digitalRead(BUTTON) == LOW) break;
     }
     delay(10);
   }
@@ -936,98 +1104,117 @@ float estimate_MOI() {
 }
 
 void calibrate() {
+  Serial.println();
+  Serial.println("========== ENTERING CALIBRATION MODE ==========");
+  Serial.println("Raw nauReadChannel() values echoed below as [CAL] lines");
+  calActive = true;
+  calibrateImpl();
+  calActive = false;
+  Serial.println("========== CALIBRATION MODE EXIT ==========");
+  Serial.println();
+}
+
+void calibrateImpl() {
   tare();
 
   float weights[4] = {0.0f, 100.0f, 200.0f, 300.0f};
-  long readings1[4];
-  long readings2[4];
-  readings1[0] = scale1.get_offset();
-  readings2[0] = scale2.get_offset();
+  long readingsHead[4];
+  long readingsHandle[4];
+  readingsHead[0]   = tareHead;    // zero-load reading from tare()
+  readingsHandle[0] = tareHandle;
 
+  // Head channel (CH2 / load cell B)
   for (int i = 1; i < 4; ++i) {
-    showStatus(String("Place ") + (int)weights[i] + "g on scale 1", "then press button");
+    showStatus(String("Place ") + (int)weights[i] + "g on HEAD", "then press button");
     if (!waitForButtonPress()) {
       Serial.println("Calibration aborted by user");
       showStatus("Calibration", "aborted");
       delay(1000);
       return;
     }
-    readings1[i] = readStable(scale1);
-    showStatus(String("S1 read: ") + String(readings1[i]), String((int)weights[i]) + "g captured");
+    if (!nauReadChannel(CH_HEAD, MEAS_SAMPLES, readingsHead[i])) {
+      showStatus("Cal failed!", "Head read err");
+      delay(2000);
+      return;
+    }
+    showStatus(String("Head: ") + String(readingsHead[i]), String((int)weights[i]) + "g captured");
     delay(800);
   }
 
+  // Handle channel (CH1)
   for (int i = 1; i < 4; ++i) {
-    showStatus(String("Place ") + (int)weights[i] + "g on scale 2", "then press button");
+    showStatus(String("Place ") + (int)weights[i] + "g on HANDLE", "then press button");
     if (!waitForButtonPress()) {
       Serial.println("Calibration aborted by user");
       showStatus("Calibration", "aborted");
       delay(1000);
       return;
     }
-    readings2[i] = readStable(scale2);
-    showStatus(String("S2 read: ") + String(readings2[i]), String((int)weights[i]) + "g captured");
+    if (!nauReadChannel(CH_HANDLE, MEAS_SAMPLES, readingsHandle[i])) {
+      showStatus("Cal failed!", "Handle read err");
+      delay(2000);
+      return;
+    }
+    showStatus(String("Handle: ") + String(readingsHandle[i]), String((int)weights[i]) + "g captured");
     delay(800);
   }
 
-  // Calculate calibration factor for scale 1
+  // Least-squares regression for the head channel
   float sumW = 0.0f, sumR = 0.0f;
-  for (int i = 0; i < 4; ++i) { sumW += weights[i]; sumR += readings1[i]; }
+  for (int i = 0; i < 4; ++i) { sumW += weights[i]; sumR += readingsHead[i]; }
   float meanW = sumW / 4.0f; float meanR = sumR / 4.0f;
   float num = 0.0f, den = 0.0f;
   for (int i = 0; i < 4; ++i) {
-    num += (weights[i] - meanW) * (readings1[i] - meanR);
+    num += (weights[i] - meanW) * (readingsHead[i] - meanR);
     den += (weights[i] - meanW) * (weights[i] - meanW);
   }
 
   if (den < 0.001f || isnan(den) || isnan(num)) {
-    showStatus("Cal failed!", "Scale 1 bad data");
-    Serial.printf("Scale 1 calibration failed: num=%.2f den=%.2f\n", num, den);
+    showStatus("Cal failed!", "Head bad data");
+    Serial.printf("Head calibration failed: num=%.2f den=%.2f\n", num, den);
     delay(2000);
     return;
   }
 
-  calFactor1 = num / den;
-  if (calFactor1 < 0.1f || calFactor1 > 1000000.0f || isnan(calFactor1)) {
-    showStatus("Cal failed!", "Scale 1 invalid");
-    Serial.printf("Scale 1 invalid factor: %.2f\n", calFactor1);
+  calFactorHead = num / den;
+  // Accept negative (decreasing) slopes — only the magnitude must be sane.
+  if (fabsf(calFactorHead) < 0.1f || fabsf(calFactorHead) > 1000000.0f || isnan(calFactorHead)) {
+    showStatus("Cal failed!", "Head invalid");
+    Serial.printf("Head invalid factor: %.2f\n", calFactorHead);
     delay(2000);
     return;
   }
 
-  long offset1 = (long)(meanR - calFactor1 * meanW);
-  scale1.set_scale(calFactor1);
-  scale1.set_offset(offset1);
-  Serial.printf("Scale 1: calFactor=%.2f offset=%ld\n", calFactor1, offset1);
+  tareHead = (long)(meanR - calFactorHead * meanW);  // regression zero-load offset
+  Serial.printf("Head: calFactor=%.2f offset=%ld\n", calFactorHead, tareHead);
 
-  // Calculate calibration factor for scale 2
+  // Least-squares regression for the handle channel
   sumW = 0.0f; sumR = 0.0f; num = 0.0f; den = 0.0f;
-  for (int i = 0; i < 4; ++i) { sumW += weights[i]; sumR += readings2[i]; }
+  for (int i = 0; i < 4; ++i) { sumW += weights[i]; sumR += readingsHandle[i]; }
   meanW = sumW / 4.0f; meanR = sumR / 4.0f;
   for (int i = 0; i < 4; ++i) {
-    num += (weights[i] - meanW) * (readings2[i] - meanR);
+    num += (weights[i] - meanW) * (readingsHandle[i] - meanR);
     den += (weights[i] - meanW) * (weights[i] - meanW);
   }
 
   if (den < 0.001f || isnan(den) || isnan(num)) {
-    showStatus("Cal failed!", "Scale 2 bad data");
-    Serial.printf("Scale 2 calibration failed: num=%.2f den=%.2f\n", num, den);
+    showStatus("Cal failed!", "Handle bad data");
+    Serial.printf("Handle calibration failed: num=%.2f den=%.2f\n", num, den);
     delay(2000);
     return;
   }
 
-  calFactor2 = num / den;
-  if (calFactor2 < 0.1f || calFactor2 > 1000000.0f || isnan(calFactor2)) {
-    showStatus("Cal failed!", "Scale 2 invalid");
-    Serial.printf("Scale 2 invalid factor: %.2f\n", calFactor2);
+  calFactorHandle = num / den;
+  // Accept negative (decreasing) slopes — only the magnitude must be sane.
+  if (fabsf(calFactorHandle) < 0.1f || fabsf(calFactorHandle) > 1000000.0f || isnan(calFactorHandle)) {
+    showStatus("Cal failed!", "Handle invalid");
+    Serial.printf("Handle invalid factor: %.2f\n", calFactorHandle);
     delay(2000);
     return;
   }
 
-  long offset2 = (long)(meanR - calFactor2 * meanW);
-  scale2.set_scale(calFactor2);
-  scale2.set_offset(offset2);
-  Serial.printf("Scale 2: calFactor=%.2f offset=%ld\n", calFactor2, offset2);
+  tareHandle = (long)(meanR - calFactorHandle * meanW);
+  Serial.printf("Handle: calFactor=%.2f offset=%ld\n", calFactorHandle, tareHandle);
 
   saveCalibration();
   showStatus("Calibration", "complete");
@@ -1035,10 +1222,10 @@ void calibrate() {
 
 void saveCalibration() {
   CalData d;
-  d.cal1  = calFactor1;
-  d.cal2  = calFactor2;
-  d.tare1 = scale1.get_offset();
-  d.tare2 = scale2.get_offset();
+  d.cal1  = calFactorHandle;  // field "1" = handle (CH1)
+  d.cal2  = calFactorHead;    // field "2" = head   (CH2)
+  d.tare1 = tareHandle;
+  d.tare2 = tareHead;
   d.crc   = calCrc32(&d, offsetof(CalData, crc));
 
   bool ok1 = writeCalToNamespace("dualScale", d);
@@ -1069,18 +1256,16 @@ void loadCalibration() {
   }
 
   if (chosen) {
-    calFactor1 = chosen->cal1;
-    calFactor2 = chosen->cal2;
-    scale1.set_scale(calFactor1);
-    scale2.set_scale(calFactor2);
-    scale1.set_offset(chosen->tare1);
-    scale2.set_offset(chosen->tare2);
-    Serial.printf("[NVS] loaded from %s: cal1=%.6f cal2=%.6f tare1=%ld tare2=%ld crc=0x%08X\n",
-                  source, chosen->cal1, chosen->cal2, chosen->tare1, chosen->tare2, chosen->crc);
+    calFactorHandle = chosen->cal1;   // field "1" = handle (CH1)
+    calFactorHead   = chosen->cal2;   // field "2" = head   (CH2)
+    tareHandle      = chosen->tare1;
+    tareHead        = chosen->tare2;
+    Serial.printf("[NVS] loaded from %s: calHandle=%.6f calHead=%.6f tareHandle=%ld tareHead=%ld crc=0x%08X\n",
+                  source, calFactorHandle, calFactorHead, tareHandle, tareHead, chosen->crc);
   } else {
     Serial.println("[NVS] No valid calibration found in primary or backup - running uncalibrated");
-    calFactor1 = 1.0f;
-    calFactor2 = 1.0f;
+    calFactorHead   = 1.0f;
+    calFactorHandle = 1.0f;
   }
 }
 
