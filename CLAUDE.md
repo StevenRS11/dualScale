@@ -173,6 +173,8 @@ float estimate_MOI() {
 **Converts:** BP from inches to mm, divides by constant
 **Result:** Approximation of moment of inertia
 
+**Known limitation:** ignores mass. A suggested replacement (parallel-axis form, not implemented) is in `IMPROVEMENTS.md`.
+
 ## Pin Definitions
 
 ```cpp
