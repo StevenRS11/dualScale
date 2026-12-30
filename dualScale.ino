@@ -176,7 +176,8 @@ enum MachineState {
   WRITING_NFC,        // Writing measurements
   WRITE_SUCCESS,      // Brief success message
   WRITE_FAILED,       // Brief failure message
-  RETRY_PROMPT        // "Retry X/5" - waiting for tag re-presentation
+  RETRY_PROMPT,       // "Retry X/5" - waiting for tag re-presentation
+  RETRYING_WRITE      // Re-sending an unverified write to the same tag
 };
 
 MachineState currentState = IDLE;
@@ -228,6 +229,7 @@ void handleWaitingForNfcState();
 void handleWritingNfcState();
 void handleWriteError(AccumulateResult result, const String& msg);
 void handleRetryPromptState();
+void handleRetryingWriteState();
 void handleWriteSuccessState();
 void handleWriteFailedState();
 
@@ -473,6 +475,7 @@ void loop() {
         } else {
           // In any other state (NFC workflow): ABORT
           Serial.println("Long press - aborting operation");
+          nfc.clearPendingWrite();
           nfc.halt();          // Release tag if one is selected
           showStatus("Cancelled");
           delay(1000);
@@ -512,6 +515,9 @@ void loop() {
       break;
     case WRITE_FAILED:
       handleWriteFailedState();
+      break;
+    case RETRYING_WRITE:
+      handleRetryingWriteState();
       break;
     case RETRY_PROMPT:
       handleRetryPromptState();
@@ -684,6 +690,13 @@ void handleWriteError(AccumulateResult result, const String& msg) {
       break;
 
     default:
+      // An unverified ST25R3916 write may already be on the tag. Accumulating
+      // again could store both weights twice, so resend only the same bytes.
+      if (nfc.hasPendingWrite()) {
+        currentState = RETRYING_WRITE;
+        stateStartTime = millis();
+        break;
+      }
       // Retry if under limit
       if (nfcRetryCount < MAX_NFC_RETRIES) {
         nfcRetryCount++;
@@ -732,6 +745,44 @@ void handleRetryPromptState() {
     tagWasRemoved = false;
     currentState = WRITING_NFC;
     stateStartTime = millis();
+  }
+}
+
+// Retry the pending bytes on the original tag UID until they verify, the
+// operator aborts (long press), or NFC_TIMEOUT. Never writes a different tag.
+void handleRetryingWriteState() {
+  static unsigned long lastStateEntry = 0;
+  static unsigned long lastPoll = 0;
+  static NfcRetryResult lastResult = NfcRetryResult::Failed;
+
+  if (stateStartTime != lastStateEntry) {
+    lastStateEntry = stateStartTime;
+    lastResult = NfcRetryResult::Failed;
+    showStatus("NFC retrying", "Hold SAME tag");
+  }
+
+  if (millis() - stateStartTime >= NFC_TIMEOUT) {
+    Serial.println("NFC retry timeout - tag contents unverified");
+    nfc.clearPendingWrite();
+    showStatus("Tag unverified", "Check tag");
+    delay(2000);
+    currentState = IDLE;
+    lastUpdate = 0;
+    return;
+  }
+
+  if (millis() - lastPoll < 250) return;
+  lastPoll = millis();
+
+  const NfcRetryResult result = nfc.retryPendingWrite();
+  if (result == NfcRetryResult::Saved) {
+    Serial.println("NFC retry verified");
+    currentState = WRITE_SUCCESS;
+    stateStartTime = millis();
+  } else if (result != lastResult) {
+    lastResult = result;
+    showStatus(result == NfcRetryResult::NotPresent ? "Tag not found" : "NFC retrying",
+               "Hold SAME tag");
   }
 }
 

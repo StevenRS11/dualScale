@@ -63,7 +63,7 @@ const unsigned long BUTTON_HOLD_TIME = 3000;  // 3 seconds
 - Short press (<3 seconds): Start measurement cycle
 - Long press (≥3 seconds): Tare scales
 
-**When in NFC workflow (MEASURING, DISPLAY_RESULTS, WAITING_FOR_NFC, WRITING_NFC, RETRY_PROMPT):**
+**When in NFC workflow (MEASURING, DISPLAY_RESULTS, WAITING_FOR_NFC, WRITING_NFC, RETRY_PROMPT, RETRYING_WRITE):**
 - Short press (<3 seconds): Ignored
 - Long press (≥3 seconds): **Abort** - selects the NFC bus, halts the tag, hands the bus back to the NAU, shows "Cancelled", returns to IDLE
 
